@@ -31,6 +31,12 @@ rooms_db = [
         "capacity": 20,
         "status": "BOOKED",
     },
+    {
+        "room_code": "LAB-AI-03",
+        "room_name": "Laboratorium Kecerdasan Artifisial",
+        "capacity": 30,
+        "status": "AVAILABLE",
+    },
 ]
 bookings_db = []
 
