@@ -151,7 +151,7 @@ jobs:
 
           echo "docker pull $image_uri (digest $3)"
           docker pull "$image"
-          docker run -d --name "$candidate" -p 127.0.0.1:8081:8080 \
+          docker run -d --name "$candidate" -p 127.0.0.1:8081:8080 -e SIMULATE_BROKEN_RELEASE=true \
             -e APP_VERSION="$version" "$image"
           if ! wait_healthy 8081; then
             echo "[AUTO-ROLLBACK TRIGGERED] Kandidat baru gagal healthcheck (HTTP $http_code)!"
