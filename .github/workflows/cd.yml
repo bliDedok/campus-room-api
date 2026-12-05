@@ -82,7 +82,8 @@ jobs:
     # Push ke main menyiapkan image. Tag v* merilis versi itu ke VM.
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
     concurrency:
       group: campus-room-production
       cancel-in-progress: false
@@ -91,7 +92,12 @@ jobs:
       VM_HOST: ${{ secrets.VM_HOST }}
 
     steps:
-      - name: SSH login, docker pull, healthcheck kandidat dan promosi
+      - name: Checkout skrip deployment
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Blue-green melalui SSH, reload Nginx dan disk pruning
         shell: bash
         env:
           IMAGE_URI: ${{ needs.build-and-publish.outputs.image_uri }}
@@ -102,81 +108,46 @@ jobs:
         run: |
           set -euo pipefail
           eval "$(ssh-agent -s)" >/dev/null
-          trap 'ssh-agent -k >/dev/null' EXIT
+          sampler=""
+          stop_sampling() {
+            if [[ -n "$sampler" ]]; then
+              kill "$sampler" 2>/dev/null || true
+              wait "$sampler" 2>/dev/null || true
+              sampler=""
+            fi
+          }
+          trap 'stop_sampling; ssh-agent -k >/dev/null' EXIT
           ssh-add - <<< "$SSH_PRIVATE_KEY"
           unset SSH_PRIVATE_KEY
 
           # Kunci HOST publik VM campus-room-api, diverifikasi melalui koneksi gcloud.
           host_keys="$RUNNER_TEMP/campus-room-known-hosts"
           echo 'campus-room-vm ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ+YDiJ4gWotZfl6e+okfQvvlScZh3joX1xBMVVqLhUH' > "$host_keys"
+          url="http://$VM_HOST/healthz"
+          samples="$RUNNER_TEMP/campus-room-public-status.txt"
+          first=$(curl --noproxy '*' -sS --connect-timeout 4 --max-time 8 \
+            -o "$RUNNER_TEMP/campus-room-before.json" -w '%{http_code}' "$url")
+          [[ $first == 200 ]]
+          jq -e '.status == "healthy"' "$RUNNER_TEMP/campus-room-before.json" >/dev/null
+          echo "$first" > "$samples"
+          (
+            while true; do
+              code=$(curl --noproxy '*' -s --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' "$url") || code=000
+              echo "$code"
+              sleep 0.5
+            done
+          ) >> "$samples" &
+          sampler=$!
           ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 \
             -o HostKeyAlias=campus-room-vm -o HostKeyAlgorithms=ssh-ed25519 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$host_keys" \
             -p "$VM_PORT" -l "$VM_USER" "$VM_HOST" \
-            bash -s -- "$IMAGE_URI" "$IMAGE_TAG" "$IMAGE_DIGEST" <<'REMOTE'
-          set -euo pipefail
-          image_uri=$1
-          version=$2
-          image="${image_uri%:*}@$3"
-          prod=campus-room-prod
-          backup=campus-room-previous
-          candidate=campus-room-candidate
-
-          exists() { docker container inspect "$1" >/dev/null 2>&1; }
-
-          wait_healthy() {
-            local port=$1 attempt
-            for attempt in {1..12}; do
-              http_code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' \
-                "http://127.0.0.1:$port/healthz") || http_code=000
-              echo "/healthz port $port (uji $attempt/12) HTTP $http_code"
-              if [[ $http_code == 200 ]]; then return 0; fi
-              sleep 2
-            done
-            return 1
-          }
-
-          restore_previous() {
-            if exists "$prod"; then docker rm -f "$prod"; fi
-            docker rename "$backup" "$prod"
-            docker start "$prod"
-          }
-
-          echo "SSH login berhasil sebagai $(whoami) di $(hostname)"
-          docker info --format 'Docker Engine {{.ServerVersion}}'
-          # Jika promosi terdahulu terputus, pulihkan produksi sebelum mencoba lagi.
-          if exists "$backup"; then restore_previous; fi
-          if exists "$candidate"; then docker rm -f "$candidate"; fi
-          trap 'docker rm -f "$candidate" >/dev/null 2>&1 || true' EXIT
-
-          echo "docker pull $image_uri (digest $3)"
-          docker pull "$image"
-          docker run -d --name "$candidate" -p 127.0.0.1:8081:8080 \
-            -e APP_VERSION="$version" "$image"
-          if ! wait_healthy 8081; then
-            echo "[AUTO-ROLLBACK TRIGGERED] Kandidat baru gagal healthcheck (HTTP $http_code)!"
-            docker logs --tail 20 "$candidate" || true
-            exit 1
-          fi
-
-          if exists "$prod"; then
-            docker rename "$prod" "$backup"
-            docker stop "$backup"
-          fi
-          if docker run -d --name "$prod" --restart unless-stopped -p 8080:8080 \
-              -e APP_VERSION="$version" "$image" && wait_healthy 8080; then
-            if exists "$backup"; then docker rm "$backup"; fi
-            echo "Rilis $version aktif pada port 8080."
-          else
-            echo "[AUTO-ROLLBACK TRIGGERED] Produksi baru gagal pada port 8080."
-            if exists "$backup"; then
-              restore_previous
-            elif exists "$prod"; then
-              docker rm -f "$prod"
-            fi
-            exit 1
-          fi
-          REMOTE
+            bash -s -- "$IMAGE_URI" "$IMAGE_TAG" "$IMAGE_DIGEST" < deploy/blue-green.sh
+          stop_sampling
+          awk '{n++; if ($1 != 200) bad++} END {
+            printf "Uji eksternal selama pergantian: %d sampel, %d gagal HTTP 200.\n", n, bad
+            if (bad || n < 2) exit 1
+          }' "$samples"
 
       - name: Verifikasi HTTP 200 dari GitHub runner
         shell: bash
@@ -185,8 +156,8 @@ jobs:
           body="$RUNNER_TEMP/campus-room-health.json"
           code=$(curl -sS --retry 4 --retry-delay 2 --retry-connrefused \
             --connect-timeout 5 --max-time 10 -o "$body" -w '%{http_code}' \
-            "http://${VM_HOST}:8080/healthz")
-          echo "Verifikasi eksternal /healthz pada port 8080: HTTP $code"
+            "http://${VM_HOST}/healthz")
+          echo "Verifikasi eksternal /healthz pada port 80: HTTP $code"
           [[ $code == 200 ]]
           jq -e --arg v "$IMAGE_TAG" \
             'select(.status == "healthy" and .version == $v) | {status, version, container_id}' "$body"
